@@ -38,6 +38,10 @@ fn main() {
                 "D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS",
                 Some("((D3D12_HEAP_FLAGS)0x400)"),
             );
+        // The final link (scripts/mingw-link.sh, gnu target only) appends
+        // -luuid and -lmingw32. ld is single-pass, libgcc's win32 thread
+        // helper references __mingwthr_key_dtor after -lmingw32 was scanned,
+        // and IID_IUnknown lives in libuuid. MSVC does not use that script.
     }
     build.compile("larp_d3d12ma");
 }
