@@ -6,7 +6,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .std("c++17")
         // Avoid MSVC 17.10+ constexpr std::mutex ABI break (0xc0000005 in MSVCP140.dll!_Mtx_lock
@@ -15,6 +16,28 @@ fn main() {
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("larp_d3d12ma");
+        .warnings(false);
+    // MinGW-w64's d3d12.h (GCC 13) ends D3D12_HEAP_FLAGS at
+    // ALLOW_ONLY_RT_DS_TEXTURES. D3D12MA's JSON dump names the three flags
+    // the Windows SDK adds next (0x100, 0x200, 0x400). The MSVC build uses
+    // the SDK enum and must not get these macros, which would rewrite it.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        // g++ rejects `enum &= int` from those macros. This is the JSON
+        // dump in D3D12MA, not the allocator. MSVC does not get the flag.
+        build.flag("-fpermissive");
+        build
+            .define(
+                "D3D12_HEAP_FLAG_HARDWARE_PROTECTED",
+                Some("((D3D12_HEAP_FLAGS)0x100)"),
+            )
+            .define(
+                "D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH",
+                Some("((D3D12_HEAP_FLAGS)0x200)"),
+            )
+            .define(
+                "D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS",
+                Some("((D3D12_HEAP_FLAGS)0x400)"),
+            );
+    }
+    build.compile("larp_d3d12ma");
 }
