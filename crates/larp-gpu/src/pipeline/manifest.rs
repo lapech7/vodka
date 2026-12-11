@@ -20,12 +20,16 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! One file per identity, `warm-manifest-v1-<64 hex>.bin` beside the blobs:
+//! [`MAGIC`], the identity (32 bytes), then records of 32 bytes: the title
+//! pipeline's key and its blob's name, 16 bytes each (both are 32 hex digits).
+//! A torn last record is ignored; of two records of one key the later wins.
+//! It is written whole, to a temporary name renamed over it, by whoever saves
+//! the list of creations (`super::blobs::save_created`), when something changed.
+//! The single file older builds wrote (`warm-manifest-v1.bin`) is renamed onto
+//! the identity stored inside it, so a settings change no longer discards the
+//! manifest of the settings you had, and switching back reuses it. At most
+//! [`MANIFEST_KEEP`] identity files are kept.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -40,7 +44,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+/// The single file written before identities had their own files.
 const FILE: &str = "warm-manifest-v1.bin";
+/// How many identity files to keep. The one in use is always kept as well.
+const MANIFEST_KEEP: usize = 8;
+/// Sorted environment names that went into the last identity, so a miss can
+/// say which names changed. Names only: values are paths and user settings.
+const ENV_KEYS: &str = "warm-manifest-env-keys.txt";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -49,10 +59,19 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-/// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging, UI/presentation toggles, stall and crash
-/// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 26] = [
+/// Variables of these names change nothing a blob's name follows from.
+///
+/// A blob's name is a hash of the host description (`super::blobs::name`):
+/// shader bytes and pipeline state. A name belongs here only when nothing
+/// that builds that description reads it. That is not the translator's
+/// [`larp_shader::SWITCHES`], not the screen-effect strips (`shader_cache`:
+/// `LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES`, `LARP_HEAT_HAZE`),
+/// not `LARP_SHADER_REPLACE`, not `LARP_MIP_BIAS` (static samplers), and not
+/// `LARP_PIPELINE_BLOBS`. Presentation, upscalers, frame generation, paths,
+/// input, and compile scheduling change which pipelines the title asks for
+/// or when they are built, not the blob of a given title key (skuza-oss/vodka
+/// issue 572).
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -79,6 +98,69 @@ const RUNTIME_ONLY: [&str; 26] = [
     "LARP_VSYNC",
     "LARP_TEARING",
     "LARP_MOUSE_RAW_THREAD",
+    // Presentation and post-process that do not change translated shaders.
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_SHARPENING",
+    "LARP_SHARPENER",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_PATH",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_DLSS_INT8_FG",
+    "LARP_DLSS_JITTER",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_XESS_FG",
+    "LARP_XESS_JITTER",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MFG_UNLOCKER",
+    "LARP_MFG_STREAMLINE_MOST",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_REFLEX",
+    "LARP_REFLEX_WITH_XEFG",
+    "LARP_SL_BUFFERS",
+    "LARP_RR",
+    "LARP_HDR",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HDR_MAX_NITS",
+    "LARP_DISPLAY_MODE",
+    "LARP_RESOLUTION",
+    "LARP_FRAME_RATE",
+    "LARP_NO_TEARING",
+    "LARP_PERF_OVERLAY",
+    "LARP_OVERLAY_THEME",
+    "LARP_AIM_VIGNETTE",
+    // Paths, input, and scheduling. The blobs directory is already its own
+    // identity part, so `LARP_CACHE_DIR` does not need a second copy here.
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_MNK_BINDINGS",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_OWNED",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_PIPELINE_WORKERS",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_THROTTLE_NV_COMPILER",
+    "LARP_NV_COMPILER_PRIO",
+    "LARP_THIN_THREADS",
+    "LARP_DEFER_LISTS",
+    "LARP_WAIT_PIPELINES",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_ULTRAWIDE",
+    "LARP_RT",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_FIRST_PERSON",
+    "LARP_DRAW_SCALE",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -92,7 +174,9 @@ pub(crate) enum Mode {
 }
 
 /// The words `LARP_WARM_MANIFEST` takes.
-const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "verify"];
+const WORDS: [&str; 9] = [
+    "0", "off", "false", "no", "1", "on", "true", "yes", "verify",
+];
 
 /// `LARP_WARM_MANIFEST`'s mode: on unless an off word or `verify`; a value
 /// that is none of [`WORDS`] warns and is on.
@@ -186,25 +270,23 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
+    let Some(identity) = identity_now(dir) else {
+        return;
     };
+    let path = dir.join(manifest_file_name(&identity));
+    let (entries, found, dirty) = load_entries(dir, &identity);
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded {
+        mode,
+        path: path.clone(),
+        identity,
+        state: Mutex::new(State { entries, dirty }),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
+    let env_note = remember_env_keys(dir, &env_key_lines(&blob_env(std::env::vars_os())));
     if count > 0 {
         tracing::info!(
             entries = count,
@@ -213,8 +295,15 @@ pub(crate) fn load() {
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(
+            file = found,
+            ?mode,
+            ms,
+            env = env_note.as_deref().unwrap_or("no recorded env diff"),
+            "pipeline warm manifest: no entries for this identity"
+        );
     }
+    prune_manifests(dir, &path);
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -254,13 +343,17 @@ fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own:
 
 /// Puts `key`'s `name` in `entries`; whether that changed them.
 fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
-    let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
+    let (Some(key), Some(name)) = (hex16(key), hex16(name)) else {
+        return false;
+    };
     entries.insert(key, name) != Some(name)
 }
 
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
+    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else {
+        return;
+    };
     let mut state = state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
@@ -320,7 +413,10 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 
 /// The file's entries, if it is a manifest of `identity`.
 fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+    if bytes.len() < HEADER
+        || &bytes[..MAGIC.len()] != MAGIC
+        || bytes[MAGIC.len()..HEADER] != identity[..]
+    {
         return None;
     }
     let mut entries = Entries::new();
@@ -364,6 +460,186 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// `warm-manifest-v1-<identity hex>.bin`. The whole identity, so two
+/// different builds never share a file.
+fn manifest_file_name(identity: &[u8; IDENTITY]) -> String {
+    format!("warm-manifest-v1-{}.bin", hex_encode(identity))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(HEX[(byte >> 4) as usize]));
+        text.push(char::from(HEX[(byte & 0xf) as usize]));
+    }
+    text
+}
+
+/// The identity stored in a manifest file, if the header is one.
+fn identity_of(bytes: &[u8]) -> Option<[u8; IDENTITY]> {
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    let mut identity = [0u8; IDENTITY];
+    identity.copy_from_slice(&bytes[MAGIC.len()..HEADER]);
+    Some(identity)
+}
+
+/// Renames the legacy single file onto the identity it contains, when that
+/// identity does not already have a file. A legacy file that is not a
+/// manifest is left in place.
+fn adopt_legacy(dir: &Path) {
+    let legacy = dir.join(FILE);
+    let bytes = match std::fs::read(&legacy) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(error = %error, path = %legacy.display(), "pipeline warm manifest: legacy file not read");
+            return;
+        }
+    };
+    let Some(identity) = identity_of(&bytes) else {
+        tracing::warn!(path = %legacy.display(), "pipeline warm manifest: legacy file is not a manifest, left in place");
+        return;
+    };
+    let dest = dir.join(manifest_file_name(&identity));
+    if dest.exists() {
+        if let Err(error) = std::fs::remove_file(&legacy) {
+            tracing::warn!(error = %error, "pipeline warm manifest: legacy file left beside its identity file");
+        }
+        return;
+    }
+    if let Err(error) = std::fs::rename(&legacy, &dest) {
+        tracing::warn!(
+            error = %error,
+            from = %legacy.display(),
+            to = %dest.display(),
+            "pipeline warm manifest: legacy file not renamed"
+        );
+    }
+}
+
+/// Entries for `identity`, and whether they differ from the file on disk
+/// (`dirty`: a legacy file of this identity that could not be renamed, so
+/// the next save writes the identity file).
+fn load_entries(dir: &Path, identity: &[u8; IDENTITY]) -> (Entries, &'static str, bool) {
+    adopt_legacy(dir);
+    let path = dir.join(manifest_file_name(identity));
+    match std::fs::read(&path) {
+        Ok(bytes) => match decode(&bytes, identity) {
+            Some(entries) => return (entries, "this identity", false),
+            None => {
+                tracing::warn!(path = %path.display(), "pipeline warm manifest: file failed its identity check");
+                return (Entries::new(), "rejected", true);
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(error = %error, path = %path.display(), "pipeline warm manifest: not read");
+            return (Entries::new(), "unreadable", false);
+        }
+    }
+    match std::fs::read(dir.join(FILE)) {
+        Ok(bytes) => match decode(&bytes, identity) {
+            Some(entries) => (entries, "legacy file of this identity", true),
+            None => (Entries::new(), "none for this identity", false),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Entries::new(), "none", false),
+        Err(error) => {
+            tracing::warn!(error = %error, "pipeline warm manifest: legacy file not read");
+            (Entries::new(), "unreadable", false)
+        }
+    }
+}
+
+/// Drops identity files past [`MANIFEST_KEEP`], newest first. `keep` stays
+/// even when it is older than those.
+fn prune_manifests(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("warm-manifest-v1-") && name.ends_with(".bin")) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((modified, entry.path()));
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (index, (_, path)) in files.into_iter().enumerate() {
+        if index < MANIFEST_KEEP || path == keep {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::warn!(error = %error, path = %path.display(), "pipeline warm manifest: old identity file not removed");
+        }
+    }
+}
+
+/// `NAME <16 hex of the value>` for each variable in `env`, sorted. The value
+/// itself stays out of the note: it is often a path.
+fn env_key_lines(env: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
+    let mut lines: Vec<String> = env
+        .iter()
+        .map(|(key, value)| {
+            let name = String::from_utf8_lossy(key).to_ascii_uppercase();
+            let digest = blake3::hash(value);
+            format!("{name} {}", &digest.to_hex()[..16])
+        })
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
+fn note_name(line: &str) -> &str {
+    line.split_once(' ').map(|(name, _)| name).unwrap_or(line)
+}
+
+/// Writes `lines` for the next start. When a previous note exists and
+/// differs, names the variables that were added, removed, or given a new value.
+fn remember_env_keys(dir: &Path, lines: &[String]) -> Option<String> {
+    let path = dir.join(ENV_KEYS);
+    let previous = std::fs::read_to_string(&path).ok();
+    if let Err(error) = std::fs::write(&path, lines.join("\n") + "\n") {
+        tracing::warn!(error = %error, "pipeline warm manifest: env names not recorded");
+    }
+    let previous = previous?;
+    let prev: Vec<&str> = previous.lines().filter(|line| !line.is_empty()).collect();
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for line in lines {
+        let name = note_name(line);
+        match prev.iter().copied().find(|old| note_name(old) == name) {
+            None => added.push(name),
+            Some(old) if old != line.as_str() => changed.push(name),
+            Some(_) => {}
+        }
+    }
+    let removed: Vec<&str> = prev
+        .iter()
+        .copied()
+        .map(note_name)
+        .filter(|name| !lines.iter().any(|line| note_name(line) == *name))
+        .collect();
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "added [{}] removed [{}] changed [{}]",
+        added.join(", "),
+        removed.join(", "),
+        changed.join(", ")
+    ))
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
@@ -524,7 +800,10 @@ fn module(name: &str) -> Vec<u8> {
     let mut path = vec![0u16; ROOM];
     // SAFETY: a module's handle and a buffer of the length given.
     let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
-    let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
+    let Some(path) = path
+        .get(..length)
+        .filter(|p| !p.is_empty() && p.len() < ROOM)
+    else {
         out.extend_from_slice(b": no path");
         return out;
     };
@@ -558,14 +837,21 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
-        && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        && !RUNTIME_ONLY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
         .filter(|(key, _)| affects_blobs(key))
-        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
+        .map(|(key, value)| {
+            (
+                key.as_encoded_bytes().to_vec(),
+                value.as_encoded_bytes().to_vec(),
+            )
+        })
         .collect();
     env.sort();
     env
@@ -583,7 +869,10 @@ mod tests {
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
-            modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
+            modules: [
+                b"d3d12.dll: C:/w/d3d12.dll".to_vec(),
+                b"D3D12Core.dll: not loaded".to_vec(),
+            ],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
     }
@@ -592,7 +881,10 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_eq!(
+            translation_settings_for(0b101),
+            translation_settings_for(0b101)
+        );
     }
 
     #[test]
@@ -607,10 +899,16 @@ mod tests {
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
-            ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
+            ("d3d12core", |p| {
+                p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()
+            }),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
-            ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
-            ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
+            ("env added", |p| {
+                p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))
+            }),
+            ("env split", |p| {
+                p.env[0] = (b"LARP_X1".to_vec(), Vec::new())
+            }),
         ];
         let base = parts().identity();
         assert_eq!(base, parts().identity(), "deterministic");
@@ -618,31 +916,82 @@ mod tests {
         for (name, flip) in flips {
             let mut p = parts();
             flip(&mut p);
-            assert!(seen.insert(p.identity()), "{name} did not change the identity");
+            assert!(
+                seen.insert(p.identity()),
+                "{name} did not change the identity"
+            );
         }
     }
 
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
-            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_TEARING", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_PRELOAD",
+            "LARP_PRELOAD_FLUSH_S",
+            "LARP_KEEP_GRAPHICS_PIPELINES",
+            "LARP_KEEP_DRAWN_PIPELINES",
+            "LARP_KEEP_WORLD_LOAD",
+            "LARP_QUAD_PREWARM",
+            "LARP_QUAD_VARIANT_WAIT",
+            "LARP_PIPELINE_BLOBS_MEMORY_MB",
+            "LARP_PIPELINE_WAIT_MS",
+            "LARP_PIPELINE_HOLD_PRIORITY",
+            "LARP_WORKER_STACK_MB",
+            "LARP_LOG",
+            "LARP_LOG_FILE",
+            "LARP_CARD_TIMES",
+            "LARP_WARM_MANIFEST",
+            "LARP_HIDE_PIPELINE_BANNER",
+            "LARP_GAME_LANGUAGE",
+            "LARP_WEATHER_FIX",
+            "LARP_VSYNC",
+            "LARP_TEARING",
+            "larp_log",
+            "PATH",
+            "LARPX",
+            "LARP_SHADER_REPLACE",
+            "VKD3D_CONFIG",
+            "LARP_PRELOADX",
+            "Larp_Pipeline_Blobs",
+            "LARP_UPSCALER",
+            "LARP_DLSS_PRESET",
+            "LARP_RESOLUTION",
+            "LARP_SUBRENDER_WORKERS",
+            "LARP_FRAME_GENERATION",
+            "LARP_REFLEX",
         ];
-        let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
+        let env = blob_env(
+            vars.iter()
+                .rev()
+                .map(|k| (OsString::from(k), OsString::from("v"))),
+        );
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        assert_eq!(
+            names,
+            [
+                &b"LARP_PRELOADX"[..],
+                b"LARP_SHADER_REPLACE",
+                b"Larp_Pipeline_Blobs",
+                b"VKD3D_CONFIG"
+            ]
+        );
     }
 
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES
+            .iter()
+            .copied()
+            .chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
-            assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
-            assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
+            assert!(
+                affects_blobs(OsStr::new(input)),
+                "{input} is left out of the identity"
+            );
+            assert!(
+                !RUNTIME_ONLY.contains(&input),
+                "{input} is listed as runtime-only"
+            );
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
@@ -661,7 +1010,10 @@ mod tests {
         assert_eq!(bytes.len(), HEADER + 3 * RECORD);
         let expected: Entries = entries.iter().copied().collect();
         assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
+        assert_eq!(
+            bytes,
+            encode(&identity, entries.iter().rev().copied().collect())
+        );
 
         let mut torn = bytes.clone();
         torn.extend_from_slice(&[9; RECORD - 1]);
@@ -677,16 +1029,27 @@ mod tests {
         let mut twice = bytes.clone();
         twice.extend_from_slice(&name(3));
         twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        assert_eq!(
+            decode(&twice, &identity).unwrap().get(&name(3)),
+            Some(&name(9))
+        );
 
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
+        let nonce = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE);
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -697,7 +1060,10 @@ mod tests {
         assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
         let mut entries = Entries::new();
         assert!(note_into(&mut entries, key, name));
-        assert!(!note_into(&mut entries, key, name), "the same entry is no change");
+        assert!(
+            !note_into(&mut entries, key, name),
+            "the same entry is no change"
+        );
         for bad in [
             "",
             "abc",
@@ -752,11 +1118,138 @@ mod tests {
         }
         assert_eq!(mode(Some("verify")), Mode::Verify);
         assert_eq!(mode(Some(" Verify")), Mode::Verify);
-        for on in [None, Some("1"), Some(""), Some(" "), Some("on"), Some("TRUE"), Some("yes")] {
+        for on in [
+            None,
+            Some("1"),
+            Some(""),
+            Some(" "),
+            Some("on"),
+            Some("TRUE"),
+            Some("yes"),
+        ] {
             assert_eq!(mode(on), Mode::On, "{on:?}");
         }
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn presentation_knobs_stay_out_and_description_inputs_stay_in() {
+        for knob in [
+            "LARP_UPSCALER",
+            "LARP_UPSCALER_SCALE",
+            "LARP_DLSS_PRESET",
+            "LARP_DLSS_PATH",
+            "LARP_FRAME_GENERATION",
+            "LARP_FRAME_GENERATOR",
+            "LARP_REFLEX",
+            "LARP_RESOLUTION",
+            "LARP_SUBRENDER_WORKERS",
+            "LARP_ASYNC_COMPUTE",
+            "LARP_AIM_VIGNETTE",
+            "LARP_RR",
+            "LARP_SHARPENING",
+        ] {
+            assert!(
+                !affects_blobs(OsStr::new(knob)),
+                "{knob} changes the warm identity"
+            );
+        }
+        for input in [
+            "LARP_DEPTH_OF_FIELD",
+            "LARP_VIGNETTE",
+            "LARP_DARK_EDGES",
+            "LARP_HEAT_HAZE",
+            "LARP_MIP_BIAS",
+            "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_BLOBS",
+            "LARP_SHADER_OPT",
+            "LARP_CLASSIFIER_UINT",
+            "VKD3D_CONFIG",
+        ] {
+            assert!(
+                affects_blobs(OsStr::new(input)),
+                "{input} is left out of the identity"
+            );
+        }
+    }
+
+    #[test]
+    fn each_identity_has_its_own_file_and_the_legacy_file_is_kept() {
+        let one = [1u8; IDENTITY];
+        let two = [2u8; IDENTITY];
+        assert_ne!(manifest_file_name(&one), manifest_file_name(&two));
+        assert_ne!(manifest_file_name(&one), FILE);
+        assert!(manifest_file_name(&one).starts_with("warm-manifest-v1-"));
+        assert!(manifest_file_name(&one).ends_with(".bin"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-manifest-identity-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = encode(&one, vec![(name(1), name(2))]);
+        std::fs::write(dir.join(FILE), &legacy).unwrap();
+        let (entries, found, dirty) = load_entries(&dir, &one);
+        assert_eq!(found, "this identity");
+        assert!(!dirty);
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        assert!(!dir.join(FILE).exists(), "legacy file renamed");
+        assert!(dir.join(manifest_file_name(&one)).is_file());
+
+        let (other, found, dirty) = load_entries(&dir, &two);
+        assert!(other.is_empty(), "{found}");
+        assert!(!dirty);
+        assert_eq!(
+            entries.get(&name(1)),
+            Some(&name(2)),
+            "the other identity is untouched"
+        );
+
+        let note = remember_env_keys(
+            &dir,
+            &[
+                "LARP_RT 1111111111111111".into(),
+                "LARP_SHADER_REPLACE aaaaaaaaaaaaaaaa".into(),
+            ],
+        );
+        assert!(note.is_none(), "the first note has nothing to diff");
+        let note = remember_env_keys(
+            &dir,
+            &[
+                "LARP_SHADER_REPLACE bbbbbbbbbbbbbbbb".into(),
+                "VKD3D_CONFIG cccccccccccccccc".into(),
+            ],
+        );
+        let note = note.expect("a change is reported");
+        assert!(note.contains("added [VKD3D_CONFIG]"), "{note}");
+        assert!(note.contains("removed [LARP_RT]"), "{note}");
+        assert!(note.contains("changed [LARP_SHADER_REPLACE]"), "{note}");
+
+        for n in 0..12u64 {
+            let path = dir.join(format!("warm-manifest-v1-{n:064x}.bin"));
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n),
+            )
+            .unwrap();
+        }
+        let current = dir.join(manifest_file_name(&one));
+        prune_manifests(&dir, &current);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".bin"))
+            .collect();
+        assert!(left.iter().any(|name| name == &manifest_file_name(&one)));
+        assert!(left.len() <= MANIFEST_KEEP + 1, "{left:?}");
+        assert!(left.len() >= MANIFEST_KEEP, "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

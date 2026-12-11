@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Warm pipeline manifests survive presentation changes** (upstream issue [#572](https://github.com/skuza-oss/vodka/issues/572)). Each identity is stored as `warm-manifest-v1-<64 hex>.bin`. The old single `warm-manifest-v1.bin` is renamed onto the identity inside it, and the eight newest identity files are kept, so switching the upscaler, DLSS preset, frame generation, resolution, or similar settings no longer throws away a manifest you can switch back to. Those settings are left out of the identity because they are not read when a pipeline blob is named. Screen-effect strips (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES`, `LARP_HEAT_HAZE`), `LARP_MIP_BIAS`, `LARP_SHADER_REPLACE`, `LARP_PIPELINE_BLOBS`, and the translator switches stay in the identity. A miss logs which of those variables were added, removed, or changed, by name only.
+- **`larp-game` builds on non-Windows hosts.** `tracing` was a Windows-only dependency while `prompts/playstation.rs` is compiled everywhere, so `cargo test -p larp-game` failed on Linux before any test ran.
+
+### Tests
+- `larp-deflate`: one decompressor inflates two different zlib streams, repeats them, and still works after a truncated stream. This does not reproduce upstream issues [#551](https://github.com/skuza-oss/vodka/issues/551) / [#559](https://github.com/skuza-oss/vodka/issues/559); those need the bytes DirectStorage actually read.
+
+### Build
+- Windows-gnu cross builds of D3D12MA define the three heap flags missing from MinGW-w64's `d3d12.h` (`0x100`, `0x200`, `0x400`) and pass `-fpermissive` for that JSON dump. `scripts/mingw-link.sh` appends `-luuid` and `-lmingw32` so that link can finish. The MSVC release build is unchanged.
+
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
 
 > **First launch after upgrading (~5–7 min one-time, >92% cache preserved):** Fixing the `narrow_guarded_selects` shader compiler bug triggers a one-time CPU DXIL re-translation and recompiles only the ~5% of pipelines (`~5,520` of `107,356`) whose DXIL actually changed — **over 92% of your existing D3D12 pipeline blobs remain cached on disk**. Every launch after that uses the new **Warm Pipeline Manifest** (`warm-manifest-v1.bin`) and completes startup in **~10 seconds**.

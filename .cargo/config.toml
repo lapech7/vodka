@@ -1,3 +1,8 @@
+# Linux cross check of the Windows-gnu target. The MSVC release build does
+# not read this section. See scripts/mingw-link.sh.
+[target.x86_64-pc-windows-gnu]
+linker = "scripts/mingw-link.sh"
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's
